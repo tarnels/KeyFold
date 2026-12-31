@@ -111,16 +111,16 @@ export function transport(config: CloudConfig) {
 
   async function verifyConditionalWrite(): Promise<void> {
     const key = `.keypocket-probe-${crypto.randomUUID()}`;
-    await put('KeyPocket conditional write probe', null, key);
+    await put('KeyFold conditional write probe', null, key);
     try {
       const existing = await read(key);
       if (!existing) throw new VaultError('无法读回同步探测对象。');
       for (const expected of [null, `"stale-${crypto.randomUUID()}"`]) {
-        try { await put('KeyPocket probe', expected, key); }
+        try { await put('KeyFold probe', expected, key); }
         catch (failure) { if (failure instanceof CloudRace) continue; throw failure; }
         throw new VaultError('所选存储未拒绝过期的条件写。');
       }
-      await put('KeyPocket verified probe', existing.etag, key);
+      await put('KeyFold verified probe', existing.etag, key);
     } finally {
       const cleanup = await request(key, { method: 'DELETE' });
       if (!cleanup.ok && cleanup.status !== 404) throw new VaultError('无法清理同步探测对象，请检查存储的删除权限。');
