@@ -1,10 +1,11 @@
 import { browser } from 'wxt/browser';
 import { defineUnlistedScript } from 'wxt/utils/define-unlisted-script';
-import { fieldRole, findLoginPlan, inSameOriginFrames, planFor, samePlan, scriptedSubmitForm, submissionOwner, submittedLoginPlan, type FieldPlan, type SubmitGesture } from '../fill/form';
+import { fieldRole, findLoginPlan, inSameOriginFrames, passwordChangePlan, planFor, samePlan, scriptedSubmitForm,
+  submissionOwner, submittedLoginPlan, verificationFields, type FieldPlan, type SubmitGesture } from '../fill/form';
 import { activeInput, eventField, fillRoots, type FillRoot } from '../fill/dom';
 import { chooserSizeMessage, chooserTokenMessage, pageChannel, type ChooserMode, type FillPreferences, type PageTarget } from '../fill/protocol';
 import { closeSaveCard, showSaveCard } from '../fill/save-card';
-import { installMethodWatcher } from '../methods/page';
+import { installMethodWatcher, signedInPage } from '../methods/page';
 
 interface LoginNavigateEvent extends Event {
   userInitiated: boolean;
@@ -24,7 +25,7 @@ export default defineUnlistedScript(() => {
   const framed = window !== window.top;
   const embedded = !inSameOriginFrames();
   isolated[marker] = true;
-  if (!embedded) installMethodWatcher();
+  const passwordSubmitted = embedded ? undefined : installMethodWatcher();
 
   let prepared: { plan: FieldPlan; target: PageTarget; href: string; expiresAt: number; mode: Preparation } | undefined;
   let chooser: HTMLIFrameElement | undefined;
@@ -42,17 +43,25 @@ export default defineUnlistedScript(() => {
   let reminderRegion: HTMLElement | null = null;
   let grant: { vaultId: string; expiresAt: number | null } | undefined;
   let checking: Promise<void> | undefined;
+  let shadowSubmits: AbortController | undefined;
   let reminderRequest = 0;
   let loginEnterHeld = false;
   let submittedRegion: WeakRef<HTMLElement> | undefined;
+  let submittedAction: WeakRef<Element> | undefined;
+  let existingChallenges: WeakSet<HTMLInputElement> | undefined;
+  let awaitingVerification = false;
   let loginNavigationUntil = 0;
-  let scriptedClick: { confirm: () => void; cancel: () => void; allowReload?: boolean } | undefined;
+  let scriptedClick: { confirm: () => void; cancel: () => void; allowReload?: boolean; change?: boolean; verification?: HTMLElement } | undefined;
   const filled = new WeakMap<HTMLInputElement, string>();
+  const unchangedFill = new WeakMap<HTMLInputElement, string>();
+  let lastPassword: WeakRef<HTMLInputElement> | undefined;
+  const modeUpdates = new MutationObserver(checkPasswordMode);
   let attempted: { plan: FieldPlan; href: string; username?: string } | undefined;
   let autoTimer = 0;
   let observedRoots: FillRoot[] | undefined;
-  const formAttributes = ['type', 'disabled', 'readonly', 'action', 'formaction', 'hidden', 'aria-hidden', 'inert', 'autocomplete', 'style', 'class', 'aria-label', 'aria-labelledby', 'id', 'name', 'placeholder'];
-  const observeForms = { attributes: true, childList: true, subtree: true, attributeFilter: formAttributes };
+  const formAttributes = ['type', 'disabled', 'readonly', 'form', 'action', 'formaction', 'hidden', 'aria-hidden', 'inert', 'autocomplete',
+    'style', 'class', 'aria-label', 'aria-labelledby', 'aria-disabled', 'role', 'id', 'name', 'placeholder', 'for', 'href', 'value'];
+  const observeForms = { attributes: true, childList: true, characterData: true, subtree: true, attributeFilter: formAttributes };
   const extensionOrigin = new URL(browser.runtime.getURL('/chooser.html')).origin;
   const viewUpdates = new MutationObserver(() => {
     if (pendingPassword && !pendingPassword.readOnly) {
@@ -101,18 +110,50 @@ export default defineUnlistedScript(() => {
 
   function fillablePlan(plan: FieldPlan | undefined) {
     if (!embedded) return plan;
-    const form = plan?.password?.form;
-    return plan?.use === 'login' && form && plan.username?.form === form
-      && plan.destinations.every(origin => origin === location.origin) ? plan : undefined;
+    if (plan?.use !== 'login' || !plan.password || !plan.username
+      || plan.destinations.some(origin => origin !== location.origin)) return undefined;
+    const { username, password } = plan;
+    return password.form === username.form ? plan : undefined;
   }
 
   function confirmedPlan({ token, username }: { token: unknown; username?: unknown }) {
     const plan = proposal(token);
-    const existing = plan?.username?.value;
-    return prepared?.mode === 'automatic' && existing && existing !== username ? undefined : plan;
+    const account = plan?.username;
+    if (plan?.use === 'login' && account && typeof username === 'string') {
+      if (prepared?.mode === 'automatic' && account.value && account.value !== username) return;
+      if ((account.readOnly || account.matches(':disabled')) && account.value !== username) return;
+    }
+    return plan;
   }
 
-  function visibleEmbeddedForm(plan: FieldPlan | undefined): Promise<boolean> {
+  // A rounded overflow clip may hide the frame from IntersectionObserver v2.
+  // Verify the clipping ancestor itself and hit-test the frame in the parent.
+  async function visibleFrameClip(src: string) {
+    if (framed || document.hidden) return false;
+    const frames = [...document.querySelectorAll('iframe')].filter(frame => frame.src === src);
+    const frame = frames[0];
+    if (!frame || frames.length !== 1 || !frame.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+    let clip: Element | undefined;
+    for (let el: Element | null = frame; el; el = el.parentElement) {
+      const style = getComputedStyle(el);
+      if (!clip && style.overflow === 'hidden' && style.borderRadius !== '0px') clip = el;
+      if (style.opacity !== '1' || style.filter !== 'none' || style.transform !== 'none') return false;
+    }
+    if (!clip) return false;
+    const visible = await new Promise<boolean>(resolve => {
+      const finish = (ok: boolean) => { observer.disconnect(); window.clearTimeout(timeout); resolve(ok); };
+      const observer = new IntersectionObserver(([entry]) => finish(!!entry?.isIntersecting && 'isVisible' in entry && entry.isVisible === true),
+        { root: null, ...{ trackVisibility: true, delay: 100 } });
+      const timeout = window.setTimeout(() => finish(false), 500);
+      observer.observe(clip!);
+    });
+    if (!visible || !frame.isConnected || frame.src !== src) return false;
+    const rect = frame.getBoundingClientRect();
+    return rect.width >= 200 && rect.height >= 180 && [0.1, 0.5, 0.9].every(x =>
+      [0.1, 0.3, 0.5, 0.7, 0.9].every(y => document.elementFromPoint(rect.x + rect.width * x, rect.y + rect.height * y) === frame));
+  }
+
+  function visibleEmbeddedForm(plan: FieldPlan | undefined, clipVisible: boolean): Promise<boolean> {
     if (!plan) return Promise.resolve(false);
     const root = document.documentElement;
     const controls = new Set([root, plan.trigger, plan.username, plan.password, plan.confirmation].filter(element => element !== undefined));
@@ -122,7 +163,8 @@ export default defineUnlistedScript(() => {
       // The root measures occlusion by ancestor documents. Each control must intersect the viewport.
       const observer = new IntersectionObserver(entries => finish(entries.length === controls.size
         && entries.every(entry => entry.isIntersecting && entry.intersectionRatio > 0
-          && (entry.target !== root || 'isVisible' in entry && entry.isVisible === true))), options);
+          && (entry.target !== root || 'isVisible' in entry && entry.isVisible === true
+            || (clipVisible && entry.intersectionRatio === 1)))), options);
       const deadline = window.setTimeout(() => finish(false), 500);
       for (const element of controls) observer.observe(element);
     });
@@ -134,33 +176,86 @@ export default defineUnlistedScript(() => {
     try { action(); } finally { suppressFocusTrigger = previous; }
   }
 
-  function apply(message: { token: unknown; username?: unknown; password?: unknown }) {
+  function forgetWrittenValue(event: Event) {
+    if (event.currentTarget instanceof HTMLInputElement) unchangedFill.delete(event.currentTarget);
+  }
+
+  function stopWatchingPassword() {
+    modeUpdates.disconnect();
+    const field = lastPassword?.deref();
+    if (field) {
+      field.removeEventListener('input', forgetWrittenValue, true);
+      unchangedFill.delete(field);
+    }
+    lastPassword = undefined;
+  }
+
+  // Some sites turn the same password node into a visible SMS input without clearing it.
+  // Only undo our own unchanged write. A user edit or a replacement code belongs to the site.
+  function checkPasswordMode() {
+    const field = lastPassword?.deref();
+    if (!field?.isConnected) { stopWatchingPassword(); return; }
+    if (unchangedFill.has(field) && unchangedFill.get(field) !== field.value) unchangedFill.delete(field);
+    if (fieldRole(field) !== 'otp') return;
+    const clear = unchangedFill.has(field);
+    stopWatchingPassword();
+    filled.delete(field);
+    if (attempted?.plan.password === field) attempted = undefined;
+    if (clear) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(field, '');
+      field.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      field.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  }
+
+  function watchPasswordMode(field: HTMLInputElement) {
+    stopWatchingPassword();
+    lastPassword = new WeakRef(field);
+    unchangedFill.set(field, field.value);
+    field.addEventListener('input', forgetWrittenValue, { capture: true, once: true });
+    modeUpdates.observe(field.getRootNode(), observeForms);
+    checkPasswordMode();
+  }
+
+  async function apply(message: { token: unknown; username?: unknown; password?: unknown }) {
     const automatic = prepared?.mode === 'automatic';
+    const href = location.href;
     const plan = confirmedPlan(message);
     if (!plan) { close(); return { applied: false }; }
-    const values = new Map<HTMLInputElement, string>();
-    if (plan.use === 'login' && plan.username && (!automatic || !plan.username.value)
-      && typeof message.username === 'string' && message.username) values.set(plan.username, message.username);
+    const values: [HTMLInputElement, string][] = [];
+    if (plan.use === 'login' && plan.username && !plan.username.readOnly && !plan.username.matches(':disabled') && (!automatic || !plan.username.value)
+      && typeof message.username === 'string' && message.username) values.push([plan.username, message.username]);
     if (plan.password && typeof message.password === 'string' && message.password) {
-      values.set(plan.password, message.password);
-      if (plan.confirmation) values.set(plan.confirmation, message.password);
+      values.push([plan.password, message.password]);
+      if (plan.confirmation) values.push([plan.confirmation, message.password]);
     }
-    if (!values.size) return { applied: false };
+    if (!values.length) { close(); return { applied: false }; }
     const username = plan.use === 'generate' ? (plan.username?.value ?? '').slice(0, 1024) : undefined;
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
     if (!setter) return { applied: false };
-    if (plan.use === 'login') {
-      filled.set(plan.password ?? plan.trigger, location.href);
-    }
-    close();
+    // A controlled form can restore its previous state after each input event.
+    // Finish one field and recheck the target before revealing the next value.
+    let applied = true;
     withoutFocusTrigger(() => {
-      for (const [field, value] of values) setter.call(field, value);
-      for (const field of values.keys()) {
+      for (const [index, [field, value]] of values.entries()) {
+        if (index && !confirmedPlan(message)) { applied = false; break; }
+        setter.call(field, value);
         field.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
         field.dispatchEvent(new Event('change', { bubbles: true }));
+        if (!field.isConnected || field.value !== value) { applied = false; break; }
+        if (plan.use === 'login' && field === plan.password) {
+          watchPasswordMode(field);
+          if (field.value !== value) { applied = false; break; }
+        }
       }
+      close();
       if (!automatic && plan.trigger.isConnected) plan.trigger.focus({ preventScroll: true });
     });
+    if (!applied) return { applied: false };
+    // Let page-side input handlers finish their queued state updates before acknowledging a write.
+    await new Promise(resolve => window.setTimeout(resolve, 0));
+    if (href !== location.href || values.some(([field, value]) => !field.isConnected || field.value !== value)) return { applied: false };
+    if (plan.use === 'login') filled.set(plan.password ?? plan.trigger, href);
     return { applied: true, username };
   }
 
@@ -243,7 +338,10 @@ export default defineUnlistedScript(() => {
       document.removeEventListener('keyup', onKeyUp, true);
       document.removeEventListener('focusin', onLoginFocus, true);
       document.removeEventListener('submit', onSubmit, true);
+      shadowSubmits?.abort();
+      shadowSubmits = undefined;
       stopAutomaticFill();
+      stopWatchingPassword();
       forgetForm();
       close();
       removeFieldIcon();
@@ -277,7 +375,8 @@ export default defineUnlistedScript(() => {
 
   function fieldPlan(field: HTMLInputElement | undefined) {
     if (!field || !['text', 'tel', 'email', 'password'].includes(field.type)) return undefined;
-    return fillablePlan(planFor(field, fieldRole(field) === 'new' ? 'generate' : 'login'));
+    const plan = planFor(field, 'login');
+    return fillablePlan(plan ?? (fieldRole(field) === 'new' ? planFor(field, 'generate') : undefined));
   }
 
   function showField(field: HTMLInputElement | undefined, show: boolean) {
@@ -299,7 +398,8 @@ export default defineUnlistedScript(() => {
 
   function checkReminder(field: EventTarget | null) {
     if (!suggestions || !(field instanceof HTMLInputElement)) return;
-    if (!['username', 'password'].includes(fieldRole(field))) return;
+    if (!['username', 'password', 'new'].includes(fieldRole(field))) return;
+    watchSubmitRoot(field);
     const scope = submissionOwner(field);
     if (scope === reminderRegion && (!grant || grant.expiresAt === null || grant.expiresAt > Date.now())) return checking;
     forgetForm();
@@ -313,29 +413,99 @@ export default defineUnlistedScript(() => {
     return checking;
   }
 
-  function onSubmit(event: SubmitEvent) {
-    if (event.isTrusted && event.target instanceof HTMLFormElement) {
+  // Submit events do not cross a shadow boundary. Register on the root touched by the user.
+  function watchSubmitRoot(field: Element) {
+    const root = field.getRootNode();
+    if (!(root instanceof ShadowRoot)) return;
+    shadowSubmits ??= new AbortController();
+    root.addEventListener('submit', onSubmit, { capture: true, signal: shadowSubmits.signal });
+  }
+
+  // Verification is a continuation of the same login. Never read the challenge value.
+  function continuesVerification(event: Event) {
+    const step = scriptedClick?.verification;
+    const target = event.composedPath()[0];
+    if (!step || !(target instanceof Element) || !step.contains(target)) return false;
+    if (target === step && event.type === 'submit') return true;
+    if (target instanceof HTMLInputElement && fieldRole(target) === 'otp') return true;
+    const button = target.closest('button, [role="button"], input[type="submit"], input[type="button"]');
+    const label = button instanceof HTMLInputElement ? button.value : button?.textContent;
+    return /^(?:登录|验证|确认|确定|下一步|继续|完成|提交|verify|continue|next|submit)$/i.test(label?.trim() ?? '');
+  }
+
+  function onSubmit(event: Event) {
+    if (event.isTrusted && event.target instanceof HTMLFormElement && !continuesVerification(event)) {
       scriptedClick?.cancel();
-      offerLogin(event.target, 'submit');
+      offerLogin(event.target, 'submit', event instanceof SubmitEvent ? event : undefined);
     }
   }
 
   function onCustomSubmit(event: MouseEvent | KeyboardEvent) {
-    if (event.target instanceof Element && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
-      const form = event instanceof MouseEvent && scriptedSubmitForm(event.target);
+    const target = event.composedPath()[0];
+    if (target instanceof Element && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+      watchSubmitRoot(target);
+      const form = event instanceof MouseEvent && scriptedSubmitForm(target);
       if (form && event instanceof MouseEvent) offerLogin(form, 'submit', event);
-      else offerLogin(event.target, event.type === 'keydown' ? 'enter' : 'click');
+      else offerLogin(target, event.type === 'keydown' ? 'enter' : 'click');
     }
   }
 
-  function offerLogin(trigger: Element, gesture: SubmitGesture, click?: MouseEvent) {
+  function watchPasswordChange(plan: NonNullable<ReturnType<typeof passwordChangePlan>>, vaultId: string) {
+    const { scope, current, password, username } = plan;
+    const next = password.value;
+    const previous = current?.value;
+    const success = () => {
+      const message = /密码(?:已(?:成功)?(?:修改|更改|更新|重置|设置)|(?:修改|更改|更新|重置|设置)成功)|password (?:has been |was )?(?:successfully )?(?:changed|updated|reset)/i;
+      return message.test(scope.innerText) || [...document.querySelectorAll<HTMLElement>('[role="status"], [role="alert"], [aria-live]')]
+        .some(el => el.checkVisibility() && message.test(el.innerText));
+    };
+    const alreadySuccessful = success();
+    const confirm = () => {
+      cancel();
+      if (document.hidden || loginRejected(document.body)) return;
+      loginNavigationUntil = Date.now() + 90_000;
+      void browser.runtime.sendMessage({ channel: pageChannel, type: 'submitted-login',
+        target: { vaultId, username, password: next, change: true, previous } }).catch(() => undefined);
+    };
+    const observer = new MutationObserver(() => {
+      if (loginRejected(document.body)) cancel();
+      else if (!password.isConnected || !password.checkVisibility() || (!alreadySuccessful && success())) confirm();
+    });
+    const cancel = () => { observer.disconnect(); clearTimeout(expiry); scriptedClick = undefined; };
+    const expiry = window.setTimeout(cancel, 30_000);
+    scriptedClick?.cancel();
+    submittedRegion = new WeakRef(scope);
+    scriptedClick = { confirm, cancel, allowReload: true, change: true };
+    observer.observe(document.documentElement, { childList: true, characterData: true, subtree: true,
+      attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
+  }
+
+  function offerLogin(trigger: Element, gesture: SubmitGesture, event?: MouseEvent | SubmitEvent) {
     if (document.hidden || !navigator.userActivation.isActive || !inSameOriginFrames()) return;
+    const change = passwordChangePlan(trigger, gesture);
+    if (change) {
+      passwordSubmitted?.();
+      if (gesture === 'enter') loginEnterHeld = true;
+      const scope = submissionOwner(change.password);
+      if (grant && reminderRegion === scope && (grant.expiresAt === null || grant.expiresAt > Date.now())) {
+        watchPasswordChange(change, grant.vaultId);
+      } else {
+        void checkReminder(change.password)?.then(() => {
+          if (grant && reminderRegion === scope && !document.hidden && change.password.isConnected)
+            watchPasswordChange(change, grant.vaultId);
+        });
+      }
+      return;
+    }
     const plan = submittedLoginPlan(trigger, gesture);
     if (!plan?.username || !plan.password || plan.destinations.some(origin => origin !== location.origin)) return;
+    if (plan.username.value.trim() && plan.password.value) passwordSubmitted?.();
     if (gesture === 'enter') loginEnterHeld = true;
+    const click = event instanceof MouseEvent ? event : undefined;
+    const action = event instanceof SubmitEvent ? event.submitter : gesture === 'click' ? trigger : undefined;
     const scope = submissionOwner(plan.password);
     if (reminderRegion === scope && grant && (grant.expiresAt === null || grant.expiresAt > Date.now())) {
-      sendLogin(plan.username, plan.password, grant.vaultId, click, plan.waitForDismissal);
+      sendLogin(plan.username, plan.password, grant.vaultId, { click, action, waitForDismissal: plan.waitForDismissal });
       return;
     }
     // A prefilled login may be submitted without either field receiving focus.
@@ -344,19 +514,24 @@ export default defineUnlistedScript(() => {
         || document.hidden || !navigator.userActivation.isActive || !inSameOriginFrames()) return;
       const current = submittedLoginPlan(trigger, gesture);
       if (current?.username && current.password && samePlan(plan, current)) {
-        sendLogin(current.username, current.password, grant.vaultId, click, current.waitForDismissal);
+        sendLogin(current.username, current.password, grant.vaultId, { click, action, waitForDismissal: current.waitForDismissal });
       }
     });
   }
 
-  function sendLogin(account: HTMLInputElement, secret: HTMLInputElement, vaultId: string, click?: MouseEvent, waitForDismissal = false) {
+  function sendLogin(account: HTMLInputElement, secret: HTMLInputElement, vaultId: string,
+    { click, action, waitForDismissal }: { click?: MouseEvent; action?: Element | null; waitForDismissal?: boolean }) {
     const { value: username } = account;
     const { value: password } = secret;
     if (!username.trim() || username.length > 1024 || !password || password.length > 64_000) return;
+    const prior = new WeakSet(verificationFields());
     let region = secret.form ?? secret.parentElement;
     while (region && !region.contains(account)) region = region.parentElement;
     function send() {
       submittedRegion = region ? new WeakRef(region) : undefined;
+      submittedAction = action ? new WeakRef(action) : undefined;
+      existingChallenges = prior;
+      awaitingVerification = false;
       loginNavigationUntil = Date.now() + 90_000;
       void browser.runtime.sendMessage({ channel: pageChannel, type: 'submitted-login', target: { vaultId, username, password } })
         .catch(() => undefined);
@@ -367,11 +542,20 @@ export default defineUnlistedScript(() => {
     const container = region;
     const confirm = () => {
       if ((!waitForDismissal && !click?.defaultPrevented) || document.hidden) return;
+      if (scriptedClick?.verification && !signedInPage()) return;
       cancel();
       send();
     };
     const observer = new MutationObserver(() => {
-      if (!container.isConnected || (!account.checkVisibility() && !secret.checkVisibility())) confirm();
+      if (container.isConnected && (account.checkVisibility() || secret.checkVisibility())) return;
+      const challenge = verificationFields().find(field => !prior.has(field));
+      if (challenge && scriptedClick) {
+        const step = challenge.form ?? challenge.closest<HTMLElement>('[role="form"], [role="dialog"], section') ?? challenge.parentElement;
+        if (!step || step === document.body || loginRejected(step)) cancel();
+        else scriptedClick.verification = step;
+        return;
+      }
+      confirm();
     });
     const cancel = () => { observer.disconnect(); clearTimeout(expiry); scriptedClick = undefined; };
     const expiry = window.setTimeout(cancel, 90_000);
@@ -380,12 +564,45 @@ export default defineUnlistedScript(() => {
     observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
   }
 
-  function loginRejected() {
+  function loginPending() {
+    const challenge = verificationFields().some(field => !existingChallenges?.has(field));
+    if (challenge) awaitingVerification = true;
+    if (awaitingVerification) return challenge || !signedInPage();
     const region = submittedRegion?.deref();
-    if (!region?.isConnected) return false;
-    const errors = region.querySelectorAll<HTMLElement>('[role="alert"], [aria-live], [class*="error" i], [id*="error" i], [data-test="error"]');
-    return Array.from(errors).some(el => el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
-      && /(?:密码|账号|帐号|账户|用户名).{0,18}(?:不正确|错误|不匹配)|(?:invalid|incorrect|wrong)\s+(?:username|password|credentials)|(?:password|credentials).{0,24}(?:incorrect|invalid|do(?:es)? not match)/i.test(el.innerText ?? ''));
+    if (!region?.isConnected || !region.checkVisibility()) return false;
+    // Only the action used to sign in is relevant. A disabled alternative can remain beside it.
+    const action = submittedAction?.deref();
+    if (action?.isConnected && action.closest(':disabled, [disabled], [aria-disabled="true"], [aria-busy="true"], .disabled, .is-disabled')
+      && action.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return true;
+    const scope = region.closest('form, [role="form"]') ?? region.parentElement ?? region;
+    if (region.closest('[aria-busy="true"]')) return true;
+    return [...scope.querySelectorAll('button, input[type=submit], input[type=button], [role=button], [role=status]')].some(el => {
+      const label = el instanceof HTMLInputElement ? el.value : el.textContent;
+      return (el.getAttribute('aria-busy') === 'true'
+        || /^(?:正在登录|登录中|验证中|正在验证|logging in|signing in)[.…\s]*$/i.test(label?.trim() ?? ''))
+        && el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+    });
+  }
+
+  function loginRejected(region = submittedRegion?.deref()) {
+    const selector = '[role="alert"], [role="status"], [aria-live], [class*="error" i], [id*="error" i], [data-test="error"], '
+      + '[class*="tips" i], [class*="message" i], [class*="msg" i], [class*="warn" i], [class*="toast" i]';
+    const root = region?.getRootNode();
+    const errors = [...document.querySelectorAll<HTMLElement>(selector)];
+    if (root instanceof ShadowRoot) errors.push(...root.querySelectorAll<HTMLElement>(selector));
+    return errors.some(el => {
+      const owner = el.closest('form, [role="form"]');
+      if (owner && region?.isConnected && region !== document.body && !owner.contains(region) && !region.contains(owner)) return false;
+      if (el.closest('[hidden], [aria-hidden="true"]') || !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+      const text = el.innerText?.trim() ?? '';
+      if (/(?:密码|[账帐][户号]|用户名|手机号码?|登录|验证码|校验码|动态码).{0,18}(?:不正确|错误|有误|不对|不匹配|不一致|失败|不符合|不存在|已过期|已失效|已锁定)/.test(text)
+        || /^(?:该|当前|您的?)?(?:手机号码?|[账帐][户号]|用户名|邮箱)(?:尚|还)?未注册(?:$|[，。！、,.!\s])/.test(text)
+        || /请(?:先)?(?:勾选|阅读并同意|同意).{0,16}(?:协议|条款|政策)/.test(text)
+        || /(?:invalid|incorrect|wrong)\s+(?:username|email|password|credentials|verification code|captcha)|(?:password|credentials).{0,24}(?:incorrect|invalid|do(?:es)? not match)/i.test(text)) return true;
+      // A validation error on the password form differs from a prompt on the next MFA screen.
+      return /请(?:先)?(?:完成(?:安全|滑块|人机)验证|拖动滑块完成验证|输入(?:图形|图片)验证码)/.test(text)
+        && !!region?.isConnected && !!region.querySelector('input[type="password" i], input[autocomplete~="current-password" i]');
+    });
   }
 
   const navigation = (window as Window & { navigation?: EventTarget }).navigation;
@@ -394,7 +611,7 @@ export default defineUnlistedScript(() => {
     const nav = event as LoginNavigateEvent;
     if (nav.destination.sameDocument) return;
     if (scriptedClick && (['push', 'replace'].includes(nav.navigationType) || nav.navigationType === 'reload' && scriptedClick.allowReload)
-      && !nav.userInitiated && nav.downloadRequest == null
+      && (!nav.userInitiated || (scriptedClick.change && nav.formData)) && nav.downloadRequest == null
       && nav.destination.url.startsWith('https://')) scriptedClick.confirm();
     if (loginNavigationUntil <= Date.now()) return;
     loginNavigationUntil = 0;
@@ -544,7 +761,7 @@ export default defineUnlistedScript(() => {
   }
 
   function onClick(event: MouseEvent) {
-    if (!event.isTrusted || event.target === icon) return;
+    if (!event.isTrusted || event.target === icon || continuesVerification(event)) return;
     scriptedClick?.cancel();
     loginNavigationUntil = 0;
     if (!embedded && event.button === 0) onCustomSubmit(event);
@@ -558,12 +775,12 @@ export default defineUnlistedScript(() => {
   }
 
   function onKey(event: KeyboardEvent) {
-    if (!event.isTrusted) return;
+    if (!event.isTrusted || continuesVerification(event)) return;
     scriptedClick?.cancel();
     if (!event.repeat) loginNavigationUntil = 0;
-    if (!embedded && event.key === 'Enter' && !event.repeat && !event.isComposing && event.target instanceof HTMLInputElement
-      && event.target === document.activeElement && event.target.type === 'password') {
-      onCustomSubmit(event);
+    if (!embedded && event.key === 'Enter' && !event.repeat && !event.isComposing) {
+      const field = eventField(event);
+      if (field && field === activeInput() && (field.type === 'password' || fieldRole(field) === 'password')) onCustomSubmit(event);
     }
     if (event.key === 'Escape' || event.key === 'Tab') close();
     if (event.key === 'ArrowDown' && event.altKey && chooserMode !== 'off') {
@@ -596,13 +813,25 @@ export default defineUnlistedScript(() => {
       watchForAutomaticFill(true);
       restoreSaveCard();
     }
-    if (message.type === 'login-feedback') respond(loginRejected() ? 'rejected' : loginEnterHeld ? 'enter-held' : 'ready');
+    if (message.type === 'login-feedback') {
+      if (loginRejected(message.change ? document.body : undefined)) respond('rejected');
+      else if (!message.change && loginPending()) respond('pending');
+      else respond(loginEnterHeld ? 'enter-held' : 'ready');
+    }
     if (message.type === 'forget-reminder') forgetForm();
     if (message.type === 'settings') reloadPreferences();
+    if (message.type === 'declares-frame') {
+      respond(!framed && [...document.querySelectorAll('iframe')].filter(frame => frame.src === message.src).length === 1);
+      return;
+    }
+    if (message.type === 'check-frame-clip') {
+      void visibleFrameClip(message.src).then(respond, () => respond(false));
+      return true;
+    }
     if (message.type === 'inspect') {
       const plan = !document.hidden && (embedded || inSameOriginFrames()) ? fillablePlan(findLoginPlan()) : undefined;
       if (plan && framed) {
-        void visibleEmbeddedForm(plan).then(visible => {
+        void visibleEmbeddedForm(plan, message.clipVisible === true).then(visible => {
           const current = visible && !document.hidden ? fillablePlan(findLoginPlan()) : undefined;
           respond(current && samePlan(current, plan) ? prepare(current, 'inspection') : null);
         }, () => respond(null));
@@ -613,13 +842,15 @@ export default defineUnlistedScript(() => {
     if (message.type === 'check' || message.type === 'apply') {
       const reply = (visible: boolean) => {
         if (message.type === 'check') respond(visible && Boolean(confirmedPlan(message)));
-        else respond(visible ? apply(message) : { applied: false });
+        else if (!visible) respond({ applied: false });
+        else void apply(message).then(respond, () => respond({ applied: false }));
       };
       if (framed) {
-        void visibleEmbeddedForm(confirmedPlan(message)).then(reply, () => reply(false));
+        void visibleEmbeddedForm(confirmedPlan(message), message.clipVisible === true).then(reply, () => reply(false));
         return true;
       }
       reply(true);
+      return message.type === 'apply';
     }
     if (message.type === 'close' && prepared && message.token === prepared.target.token) {
       const trigger = prepared.plan.trigger;
@@ -628,7 +859,16 @@ export default defineUnlistedScript(() => {
       if (message.focus && returnFocus && trigger.isConnected) withoutFocusTrigger(() => trigger.focus({ preventScroll: true }));
     }
   });
-  window.addEventListener('pagehide', () => { loginNavigationUntil = 0; loginEnterHeld = false; stopAutomaticFill(); close(); removeFieldIcon(); closeSaveCard(); forgetForm(); });
+  window.addEventListener('pagehide', () => {
+    loginNavigationUntil = 0;
+    loginEnterHeld = false;
+    stopAutomaticFill();
+    stopWatchingPassword();
+    close();
+    removeFieldIcon();
+    closeSaveCard();
+    forgetForm();
+  });
   window.addEventListener('blur', () => {
     if (pendingPassword) close();
     loginEnterHeld = false;

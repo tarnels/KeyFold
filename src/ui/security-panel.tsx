@@ -119,17 +119,22 @@ export function SecurityPanel(props: SecurityProps) {
 }
 
 export function ReminderSettings() {
+  const [loading, setLoading] = useState(true);
   const [autoFill, setAutoFill] = useState<boolean>();
   const [autoFillBusy, setAutoFillBusy] = useState(false);
   const [chooser, setChooser] = useState<ChooserMode>();
   const [chooserBusy, setChooserBusy] = useState(false);
   const [reminders, setReminders] = useState<boolean>();
+  const [remindersBusy, setRemindersBusy] = useState(false);
   const [blocked, setBlocked] = useState<string[]>([]);
   const [error, setError] = useState('');
   useEffect(() => {
-    void request('auto-fill-enabled').then(setAutoFill, failure => setError(errorMessage(failure)));
-    void request('chooser-mode').then(setChooser, failure => setError(errorMessage(failure)));
-    void request('save-reminders').then(setReminders, failure => setError(errorMessage(failure)));
+    const failed = (failure: unknown) => setError(errorMessage(failure));
+    void Promise.all([
+      request('auto-fill-enabled').then(setAutoFill, failed),
+      request('chooser-mode').then(setChooser, failed),
+      request('save-reminders').then(setReminders, failed),
+    ]).then(() => setLoading(false));
   }, []);
   useEffect(() => {
     const refresh = () => { void request('blocked-reminder-sites').then(setBlocked, failure => setError(errorMessage(failure))); };
@@ -156,10 +161,15 @@ export function ReminderSettings() {
     finally { setChooserBusy(false); }
   }
   async function changeReminders(enabled: boolean) {
-    setReminders(undefined);
+    setReminders(enabled);
+    setRemindersBusy(true);
     setError('');
     try { setReminders(await request('set-save-reminders', { enabled })); }
     catch (failure) { setReminders(!enabled); setError(errorMessage(failure)); }
+    finally { setRemindersBusy(false); }
+  }
+  if (loading) {
+    return <section class="stack"><h1>自动填充与提醒</h1><p role="status">正在读取设置…</p></section>;
   }
   return <section class="stack"><h1>自动填充与提醒</h1>
     <label class="check"><input type="checkbox" aria-label="打开网页时自动填充" checked={autoFill === true} disabled={autoFill === undefined || autoFillBusy}
@@ -172,7 +182,7 @@ export function ReminderSettings() {
       <option value="button">点击字段旁的 KeyFold 图标时显示</option>
       <option value="off">关闭网页候选</option>
     </select></label>
-    <label class="check"><input type="checkbox" aria-label="登录后提醒保存密码" checked={reminders === true} disabled={reminders === undefined}
+    <label class="check"><input type="checkbox" aria-label="登录后提醒保存密码" checked={reminders === true} disabled={reminders === undefined || remindersBusy}
       onChange={event => void changeReminders(event.currentTarget.checked)} />
       <span><strong>登录后提醒保存密码</strong><br /><small class="muted">解锁后，提交 HTTPS 登录表单时提醒保存新账号或更新密码。</small></span>
     </label>

@@ -1,5 +1,5 @@
 import { RE2JS } from 're2js';
-import { getDomain } from 'tldts';
+import { getDomain, parse } from 'tldts';
 import { httpsOrigin, type EntrySummary } from '../vault/model';
 
 type Login = Extract<EntrySummary, { kind: 'login' }>;
@@ -30,4 +30,21 @@ export function matchesLoginUrl(entry: Login, page: string): boolean {
     if (rule.mode === 'prefix') return current.href.startsWith(saved.href);
     return !!rule.pattern && RE2JS.compile(rule.pattern).test(current.href);
   });
+}
+
+// Only infer a relationship from a default host grant on the actual top page.
+// Saved child URLs (including disabled ones) keep their own matching policy.
+export function embeddedAccess(entry: Login, parent: string, child: string): 'related' | 'ask' | undefined {
+  const top = httpsOrigin(parent);
+  const frame = httpsOrigin(child);
+  if (!top || !frame || top === frame || child.length > 4096 || !matchesLoginUrl(entry, parent)
+    || !entry.origins.includes(top) || entry.urls.some(url => httpsOrigin(url) === frame)
+    || entry.uriRules?.some(rule => httpsOrigin(rule.url) === top)) return;
+  const a = new URL(top), b = new URL(frame);
+  if (a.port !== b.port) return;
+  const options = { allowPrivateDomains: true };
+  const base = parse(a.hostname, options);
+  const other = parse(b.hostname, options);
+  if (!base.domain || !other.domain || !(base.isIcann || base.isPrivate) || !(other.isIcann || other.isPrivate)) return;
+  return base.domain === other.domain ? 'related' : 'ask';
 }

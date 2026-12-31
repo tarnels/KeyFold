@@ -4,8 +4,8 @@ import { passwordCardClosed } from '../fill/protocol';
 import { methodChannel, type MethodPageState } from './protocol';
 
 const controls = 'button,a,[role="button"],[role="tab"],input[type="submit"],[aria-label],[title]';
-const loginWords = /登[录入]|扫码|sign\s*in|log\s*in|continue with|使用.{0,12}(?:账号|帐号)/i;
-const signedWords = /退出登[录入]|退出账号|个人中心|账户菜单|账号菜单|sign\s*out|log\s*out|account menu|user menu/i;
+const loginWords = /登[录陆入]|扫码|sign\s*in|log\s*in|continue with|使用.{0,12}(?:账号|帐号)/i;
+const signedWords = /退出登[录陆入]|退出账号|个人中心|账户菜单|账号菜单|sign\s*out|log\s*out|account menu|user menu/i;
 const unrelated = /绑定|关联|连接仓库|link (?:your )?account|connect (?:a )?repository|download|下载/i;
 
 function label(el: Element) {
@@ -22,6 +22,16 @@ function method(text: string) {
   if (/支付宝|alipay/i.test(text)) return '支付宝扫码';
   if (/\bqq\b/i.test(text)) return 'QQ 授权';
   if (/扫码|二维码登录|scan.{0,12}(?:qr|log in)/i.test(text)) return '扫码登录';
+}
+
+// A provider can be a clickable text tile with no link, role or button element.
+function providerTile(target: Element) {
+  for (let el: Element | null = target; el && el.matches('div, span, i, img, svg, path'); el = el.parentElement) {
+    const text = el.textContent?.trim() ?? '';
+    if (text.length > 24) break;
+    if (/^(?:使用|通过)?\s*(?:微信|QQ|支付宝)\s*(?:扫码|授权|快捷|一键|账号)?登[录陆入]$/i.test(text)
+      && visible(el) && getComputedStyle(el).cursor === 'pointer') return el;
+  }
 }
 
 function screen() {
@@ -61,6 +71,8 @@ function screen() {
     && /^(?:Account home|[账帐]户主[页頁]|帳戶主頁)(?:\s*[|·–-]|$)/i.test(document.title)) signed = true;
   return { login: login || !!qr || !!providerFrames.length, signed: signed && !awaitingAccount, qr: qrMethod, awaitingAccount };
 }
+
+export function signedInPage() { return screen().signed; }
 
 export function installMethodWatcher() {
   if (window !== window.top) return;
@@ -103,7 +115,7 @@ export function installMethodWatcher() {
   }
   function begin(candidate: string) { skipPassword = false; void send('begin', { method: candidate, signed: lastSigned }); }
   function password() {
-    if (!watching) return;
+    if (!watching || skipPassword) return;
     skipPassword = true;
     closeSaveCard(undefined, 'method');
     void send('cancel', { password: true });
@@ -113,8 +125,8 @@ export function installMethodWatcher() {
   }, true);
   document.addEventListener('click', event => {
     if (!watching || !event.isTrusted || event.button !== 0 || !(event.target instanceof Element)) return;
-    const el = event.target.closest(controls + ',img[alt]');
-    if (!el) return;
+    const el = event.target.closest(controls + ',img[alt]') ?? providerTile(event.target);
+    if (!el || el.closest('[disabled], [aria-disabled="true"], [inert], [aria-hidden="true"]')) return;
     const text = label(el);
     const link = el.closest('a');
     const href = link?.getAttribute('href') ?? '';
@@ -147,4 +159,5 @@ export function installMethodWatcher() {
   window.addEventListener('pageshow', () => refresh());
   window.addEventListener('pagehide', () => { generation++; stop(); });
   refresh();
+  return password;
 }

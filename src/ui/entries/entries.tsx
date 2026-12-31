@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { browser } from 'wxt/browser';
 import { errorMessage, request } from '../client';
 import { httpsOrigin, type Entry, type EntrySummary } from '../../vault/model';
@@ -6,7 +6,7 @@ import { matchesLoginUrl } from '../../fill/uri-match';
 import type { GeneratedDraft } from '../../fill/protocol';
 import { EntryForm } from './entry-form';
 import { AccountMark, Icon } from '../action-row';
-import type { LibraryTag, MethodLibrary } from '../../messages';
+import type { FrameGrant, LibraryTag, MethodLibrary } from '../../messages';
 import { methodRefreshKey } from '../../methods/protocol';
 import { SiteTagForm } from './site-tag-form';
 import { BulkDelete, type SelectableRecord } from './bulk-delete';
@@ -50,6 +50,7 @@ export function Entries({ active, managerVaultId, newLoginUrls, onShowAll, surfa
   const [creating, setCreating] = useState(false);
   const [favoritePending, setFavoritePending] = useState(false);
   const [error, setError] = useState('');
+  const [pendingGrant, setPendingGrant] = useState<{ id: string; grant: FrameGrant }>();
   const [notice, setNotice] = useState('');
   const list = useRef<HTMLUListElement>(null);
   const search = useRef<HTMLInputElement>(null);
@@ -104,7 +105,8 @@ export function Entries({ active, managerVaultId, newLoginUrls, onShowAll, surfa
     return () => { current = false; listRequest.current++; window.removeEventListener('focus', reload); browser.storage.onChanged.removeListener(methodsChanged); };
   }, [active, manager]);
 
-  useEffect(() => {
+  // Reset the old category before the new search box can receive its first input.
+  useLayoutEffect(() => {
     setDetailId(filter === 'all' ? savedSelection.current : undefined);
     savedSelection.current = undefined;
     setCreating(false);
@@ -283,9 +285,14 @@ export function Entries({ active, managerVaultId, newLoginUrls, onShowAll, surfa
     catch (failure) { setError(errorMessage(failure)); }
     finally { setSiteBusy(false); }
   }
-  async function fillCurrent(id: string) {
+  async function fillCurrent(id: string, grant?: FrameGrant) {
+    setPendingGrant(undefined);
     setError('');
-    try { await request('fill-current', { id }); window.close(); }
+    try {
+      const result = await request('fill-current', { id, grant });
+      if (result) setPendingGrant({ id, grant: result });
+      else window.close();
+    }
     catch (failure) { setError(errorMessage(failure)); }
   }
 
@@ -395,6 +402,13 @@ export function Entries({ active, managerVaultId, newLoginUrls, onShowAll, surfa
       </div>}
       {searchField}
       {error && <p class="error" role="alert">{error}</p>}
+      {pendingGrant && <section class="draft-panel stack" aria-label="授权登录网站">
+        <h2>允许另一个网站接收密码？</h2>
+        <p class="small">{pendingGrant.grant.parent} 嵌入了 <strong>{pendingGrant.grant.origin}</strong> 的登录框。</p>
+        <p class="small">确认后会将该登录网站加入「{pendingGrant.grant.username}」的填充授权。以后直接访问该网站也能填充。仅在信任它时允许。</p>
+        <div class="cluster"><button type="button" class="button" onClick={() => setPendingGrant(undefined)}>取消</button>
+          <button type="button" class="primary" onClick={() => void fillCurrent(pendingGrant.id, pendingGrant.grant)}>允许并填充</button></div>
+      </section>}
       {notice && <p class="success" role="status">{notice}</p>}
       {!searching && sitePage && generated && <section class="draft-panel stack" aria-label="保存新密码">
         <h2>保存新密码</h2>
@@ -452,6 +466,7 @@ export function Entries({ active, managerVaultId, newLoginUrls, onShowAll, surfa
               </button>
               {!manager && (siteHome || searching) && matched.has(entry.id) && entry.kind === 'login' &&
                 <button type="button" class="result-fill" aria-label={'填充 ' + entry.title + ' ' + entry.username}
+                  disabled={!suggestions || siteBusy} title={!suggestions ? '请先开启本站网页填充' : undefined}
                   onClick={() => void fillCurrent(entry.id)}>填充<Icon name="fill" /></button>}
             </div>
           </li>; })}

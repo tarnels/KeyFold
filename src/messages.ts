@@ -6,6 +6,14 @@ import type { ChooserMode, GeneratedDraft, SubmissionDraft } from './fill/protoc
 import type { CloudConfig } from './sync/transport';
 import type { CloudPreview, CloudResult, CloudStatus } from './sync/service';
 
+export interface FrameGrant {
+  origin: string;
+  parent: string;
+  documentId: string;
+  revision: string;
+  username: string;
+}
+
 export const channel = 'keypocket:v1';
 export const sessionStorageKey = 'keypocket-session';
 export const vaultIdleMinutes = 15;
@@ -70,7 +78,7 @@ export interface Requests {
   'export-passwords': { format: 'json' | 'csv' };
   'site-settings': undefined;
   'update-site': { origin: string; enabled: boolean };
-  'fill-current': { id: string };
+  'fill-current': { id: string; grant?: FrameGrant };
   'auto-fill-enabled': undefined;
   'set-auto-fill': { enabled: boolean };
   'chooser-mode': undefined;
@@ -131,7 +139,7 @@ export interface Responses {
   'export-passwords': string;
   'site-settings': boolean;
   'update-site': boolean;
-  'fill-current': null;
+  'fill-current': FrameGrant | null;
   'auto-fill-enabled': boolean;
   'set-auto-fill': boolean;
   'chooser-mode': ChooserMode;

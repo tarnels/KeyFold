@@ -46,7 +46,7 @@ async function dispatch(type: unknown, data: unknown): Promise<unknown> {
     case 'site-settings': return fill.siteSettings();
     case 'update-site': return fill.updateSite(fields.origin, fields.enabled);
     case 'export-passwords': return exportPasswords(fields.format);
-    case 'fill-current': return fill.fillCurrent(fields.id);
+    case 'fill-current': return fill.fillCurrent(fields.id, fields.grant);
     case 'auto-fill-enabled': return fill.autoFillEnabled();
     case 'set-auto-fill': return fill.setAutoFill(fields.enabled);
     case 'chooser-mode': return fill.chooserMode();
@@ -98,9 +98,22 @@ export default defineBackground(() => {
     return result;
   }
 
-  function scheduleReminder(tabId: number) {
-    // Let the login navigation settle before presenting the captured origin.
-    setTimeout(() => { void enqueue(() => fill.showSubmission(tabId)).catch(() => undefined); }, 450);
+  const reminders = new Map<number, ReturnType<typeof setTimeout>>();
+  function cancelReminder(tabId: number) {
+    const timer = reminders.get(tabId);
+    if (timer !== undefined) clearTimeout(timer);
+    reminders.delete(tabId);
+  }
+
+  function scheduleReminder(tabId: number, delay = 450) {
+    // Debounce submission and navigation events. A busy site must not block the vault queue.
+    cancelReminder(tabId);
+    reminders.set(tabId, setTimeout(() => {
+      void enqueue(() => fill.showSubmission(tabId)).then(result => {
+        if (result === 'pending' && !reminders.has(tabId)) scheduleReminder(tabId, 850);
+      }).catch(() => undefined);
+      reminders.delete(tabId);
+    }, delay));
   }
 
   function popupToken(sender: Browser.runtime.MessageSender | undefined) {
@@ -182,7 +195,10 @@ export default defineBackground(() => {
     if (name === sessionName) void enqueue(vault.status).catch(() => undefined);
     if (name === submittedKey) void enqueue(() => fill.cleanSubmissions()).catch(() => undefined);
   });
-  browser.tabs.onRemoved.addListener(tabId => { void enqueue(async () => { await fill.cleanSubmissions(tabId); await tabClosed(tabId); }).catch(() => undefined); });
+  browser.tabs.onRemoved.addListener(tabId => {
+    cancelReminder(tabId);
+    void enqueue(async () => { await fill.cleanSubmissions(tabId); await tabClosed(tabId); }).catch(() => undefined);
+  });
   browser.webNavigation.onCreatedNavigationTarget.addListener(event => { void enqueue(() => childOpened(event)).catch(() => undefined); });
   browser.tabs.onActivated.addListener(({ tabId }) => {
     void browser.tabs.sendMessage(tabId, { channel: pageChannel, type: 'retry-auto-fill' }).catch(() => undefined);

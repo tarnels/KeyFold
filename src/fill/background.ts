@@ -1,3 +1,4 @@
+import type { FrameGrant } from '../messages';
 import { browser } from 'wxt/browser';
 import { openEntry, openVaultData, sealVaultData } from '../vault/crypto';
 import { loadSnapshot } from '../vault/db';
@@ -5,13 +6,13 @@ import { httpsOrigin, id, object, string, VaultError, type EntrySummary, type Se
 import { assertLive, isSessionLive, touchSession } from '../vault/session';
 import { openVault, save, status, tryOpenVault } from '../vault/service';
 import { disabledSitesKey, fillStepKey, fillUsageKey, generatedKey, generatePassword, hostPattern, pageChannel, reminderBlocksPrefix, submittedKey, type Choices, type ChooserMode, type FillPreferences, type GeneratedDraft, type PageTarget, type SubmissionDraft } from './protocol';
-import { matchesLoginUrl } from './uri-match';
+import { embeddedAccess, matchesLoginUrl } from './uri-match';
 
 type Sender = Browser.runtime.MessageSender;
 type Login = Extract<EntrySummary, { kind: 'login' }>;
 interface TargetContext { tabId: number; documentId: string; origin: string }
 type FrameLocation = { documentId: string; url: string };
-interface FillContext extends TargetContext { chain: FrameLocation[]; crossOrigin: boolean }
+interface FillContext extends TargetContext { chain: FrameLocation[]; crossOrigin: boolean; declared: boolean }
 interface Intent extends FillContext { target: PageTarget; expiresAt: number }
 interface Step { id: string; origin: string; until: number }
 
@@ -27,6 +28,7 @@ interface Submission {
   vaultId: string;
   origin: string;
   displayOrigin?: string;
+  change?: boolean;
   documentId?: string;
   nextOrigin?: string;
   expiresAt: number;
@@ -54,18 +56,24 @@ async function frameContext(active: NonNullable<Awaited<ReturnType<typeof curren
     chain.push({ documentId: frame.documentId, url: frame.url });
     if (frame.frameId === 0) {
       if (frame.url !== active.url) return undefined;
-      return { tabId: active.tabId, documentId, origin, chain, crossOrigin: chain.some(row => httpsOrigin(row.url) !== origin) };
+      const crossOrigin = chain.some(row => httpsOrigin(row.url) !== origin);
+      // Never infer trust from a frame that navigated away from its declared source.
+      const declared = crossOrigin && chain.length === 2
+        && rows.filter(row => row.parentFrameId === 0 && row.url === chain[0]!.url).length === 1
+        && await sendPage<boolean>({ tabId: active.tabId, documentId: frame.documentId, origin: active.origin },
+          'declares-frame', { src: chain[0]!.url }) === true;
+      return { tabId: active.tabId, documentId, origin, chain, crossOrigin, declared };
     }
     frame = frame.parentDocumentId ? documents.get(frame.parentDocumentId) : undefined;
   }
 }
 
-async function isCurrent({ tabId, origin, chain }: { tabId: number; origin: string; chain?: FrameLocation[] }) {
+async function isCurrent({ tabId, origin, chain, declared }: { tabId: number; origin: string; chain?: FrameLocation[]; declared?: boolean }) {
   const active = await currentTab();
   if (tabId !== active?.tabId) return false;
   if (!chain) return origin === active.origin;
   const current = await frameContext(active, chain[0]!.documentId);
-  return current?.chain.length === chain.length && current.chain.every((row, index) => row.documentId === chain[index]!.documentId && row.url === chain[index]!.url);
+  return current?.chain.length === chain.length && (!declared || current.declared) && current.chain.every((row, index) => row.documentId === chain[index]!.documentId && row.url === chain[index]!.url);
 }
 
 function fromPage(sender: Sender, allowCross: boolean): TargetContext | undefined {
@@ -163,8 +171,14 @@ async function readIntents(): Promise<Record<string, Intent>> {
   return Object.fromEntries(Object.entries(values as Record<string, Intent>).filter(([, intent]) => intent.chain?.length && intent.expiresAt > Date.now()));
 }
 
-function sendPage<T>(target: TargetContext, type: string, data: object = {}): Promise<T | undefined> {
-  return browser.tabs.sendMessage(target.tabId, { channel: pageChannel, type, ...data }, { documentId: target.documentId }).catch(() => undefined);
+async function sendPage<T>(target: TargetContext & Partial<FillContext>, type: string, data: object = {}): Promise<T | undefined> {
+  let clipVisible = false;
+  const [child, parent] = target.chain ?? [];
+  if (target.declared && child && parent && ['inspect', 'check', 'apply'].includes(type)) {
+    clipVisible = await sendPage<boolean>({ ...parent, tabId: target.tabId, origin: new URL(parent.url).origin },
+      'check-frame-clip', { src: child.url }) === true;
+  }
+  return browser.tabs.sendMessage(target.tabId, { channel: pageChannel, type, ...data, clipVisible }, { documentId: target.documentId }).catch(() => undefined);
 }
 
 export async function pageMessage(type: unknown, target: unknown, sender: Sender) {
@@ -225,8 +239,9 @@ async function frameEnabled(context: FillContext) {
   return (await Promise.all([...origins].map(enabled))).every(Boolean);
 }
 
-function canFill(item: EntrySummary, { origin, chain, target }: Intent): item is Login {
-  return !item.trashedAt && item.kind === 'login' && chain.every(row => matchesLoginUrl(item, row.url))
+function canFill(item: EntrySummary, { origin, chain, target, declared }: Intent): item is Login {
+  return !item.trashedAt && item.kind === 'login' && (chain.every(row => matchesLoginUrl(item, row.url))
+    || (declared && chain.length === 2 && target.username && target.password && embeddedAccess(item, chain[1]!.url, chain[0]!.url) === 'related'))
     && target.destinations.every(destination => destination === origin || matchesLoginUrl(item, destination));
 }
 
@@ -234,6 +249,7 @@ async function apply(intent: Intent, entryId?: string): Promise<null> {
   const automatic = entryId === undefined;
   const { token } = intent.target;
   if (intent.target.use !== 'login' || intent.expiresAt <= Date.now() || !await isCurrent(intent)
+    || !await frameEnabled(intent)
     || (!automatic && !await sendPage<boolean>(intent, 'check', { token }))) throw new VaultError('页面或字段已变化，请重新选择。');
   const vault = automatic ? await tryOpenVault() : await openVault();
   if (!vault) return null;
@@ -274,10 +290,11 @@ async function readSteps(): Promise<Record<number, Step>> {
   return Object.fromEntries(Object.entries(values ?? {}).filter(([, value]) => value.until > Date.now()));
 }
 
-export async function fillCurrent(value: unknown): Promise<null> {
+export async function fillCurrent(value: unknown, approval?: unknown): Promise<FrameGrant | null> {
   const entryId = id(value);
   const active = await currentTab();
   if (!active) throw new VaultError('请在要填充的 HTTPS 网站上打开工具栏。');
+  if (!await enabled(active.origin)) throw new VaultError('本站网页填充已关闭，请先在工具栏开启。');
   const injected = await inject(active.tabId);
   const frames = await browser.webNavigation.getAllFrames({ tabId: active.tabId }).catch(() => null);
   if (!frames) throw new VaultError('页面已变化，请重新打开工具栏。');
@@ -285,14 +302,37 @@ export async function fillCurrent(value: unknown): Promise<null> {
   for (const { documentId } of injected) {
     if (!documentId) continue;
     const context = await frameContext(active, documentId, frames);
-    if (!context) continue;
+    if (!context || (context.crossOrigin && !await frameEnabled(context))) continue;
     const found = await sendPage<PageTarget>(context, 'inspect');
     if (!found) continue;
     const target = pageTarget(found);
     if (context.crossOrigin && (!target.username || !target.password || target.destinations.some(destination => destination !== context.origin))) continue;
     candidates.push({ ...context, target, expiresAt: Date.now() + 15_000 });
   }
-  if (candidates.length === 1) return apply(candidates[0]!, entryId);
+  if (candidates.length === 1) {
+    const intent = candidates[0]!;
+    if (intent.declared && intent.chain.length === 2) {
+      const vault = await openVault();
+      const entry = vault.catalog.items.find(item => item.id === entryId);
+      if (entry?.kind === 'login' && !entry.trashedAt && embeddedAccess(entry, active.url, intent.chain[0]!.url) === 'ask') {
+        const grant = { origin: intent.origin, parent: active.origin, documentId: intent.documentId,
+          revision: entry.revision, username: entry.username };
+        if (!approval) return grant;
+        const confirmed = object(approval);
+        if (confirmed.origin !== grant.origin || confirmed.parent !== grant.parent || confirmed.documentId !== grant.documentId
+          || confirmed.revision !== grant.revision || !await isCurrent(intent) || !await frameEnabled(intent)
+          || !await sendPage<boolean>(intent, 'check', { token: intent.target.token })) throw new VaultError('登录框已变化，请重新选择。');
+        const record = vault.snapshot.entries.find(row => row.id === entryId);
+        if (!record) throw new VaultError('条目密文无法读取。');
+        const body = await openEntry(vault.vaultId, vault.key, entry, record.secret);
+        await save({ ...entry, ...body, urls: [...entry.urls, intent.origin], origins: [...entry.origins, intent.origin] },
+          entry.id, entry.revision);
+        return apply(intent, entryId);
+      }
+    }
+    if (!approval) return apply(intent, entryId);
+  }
+  if (approval) throw new VaultError('登录框已变化，请重新选择。');
   if (candidates.length > 1) {
     const entry = (await openVault()).catalog.items.find(item => item.id === entryId);
     const allowed = entry && candidates.filter(intent => canFill(entry, intent));
@@ -484,12 +524,19 @@ export async function submissionNavigation(event: Browser.webNavigation.WebNavig
   await writeSubmissions(pending);
 }
 
+type LoginFeedback = 'rejected' | 'pending' | 'enter-held' | 'ready';
+
 async function loginFeedback(tabId: number, item: Submission) {
   if (!item.documentId) return;
   // A document in the back/forward cache cannot answer until the browser resumes it.
   const frame = await browser.webNavigation.getFrame({ tabId, documentId: item.documentId }).catch(() => null);
   if (frame?.documentLifecycle === 'active' && httpsOrigin(frame.url) === item.origin) {
-    return sendPage<'rejected' | 'enter-held' | 'ready'>({ tabId, origin: item.origin, documentId: item.documentId }, 'login-feedback');
+    return sendPage<LoginFeedback>({ tabId, origin: item.origin, documentId: item.documentId }, 'login-feedback', { change: item.change });
+  }
+  // A normal POST may replace the login document with a same-site rejection page.
+  const top = await browser.webNavigation.getFrame({ tabId, frameId: 0 }).catch(() => null);
+  if (top?.documentId && httpsOrigin(top.url) === item.origin) {
+    return sendPage<LoginFeedback>({ tabId, origin: item.origin, documentId: top.documentId }, 'login-feedback', { change: item.change });
   }
 }
 
@@ -504,6 +551,7 @@ export async function showSubmission(tabId: number, readyDocumentId?: string) {
   if (readyDocumentId && (!mobileCard || (!item.cardDocumentId && readyDocumentId === item.documentId))) return;
   const feedback = item.cardDocumentId ? undefined : await loginFeedback(tabId, item);
   if (feedback === 'rejected') return dismissSubmission(item.id);
+  if (feedback === 'pending') return feedback;
   if (feedback === 'enter-held') return;
   const tab = await browser.tabs.get(tabId).catch(() => undefined);
   if (!tab || tab.pendingUrl || (!readyDocumentId && !item.cardDocumentId && tab.status !== 'complete' && feedback !== 'ready')
@@ -568,9 +616,13 @@ export async function submissionMessage(token: string, type: unknown, raw: unkno
     throw new VaultError('这次保存提醒已结束。');
   }
   const { origin, vaultId } = item;
-  if (type === 'save-submission' && await loginFeedback(Number(tabId), item) === 'rejected') {
-    await dismissSubmission(item.id);
-    throw new VaultError('网站已提示登录失败，请核对账号和密码后重试。');
+  if (type === 'save-submission') {
+    const feedback = await loginFeedback(Number(tabId), item);
+    if (feedback === 'pending') throw new VaultError('网站仍在验证登录，请稍后再保存。');
+    if (feedback === 'rejected') {
+      await dismissSubmission(item.id);
+      throw new VaultError('网站已提示登录失败，请核对账号和密码后重试。');
+    }
   }
   const displayOrigin = item.displayOrigin ?? origin;
   if (item.expiresAt <= Date.now()) throw new VaultError('这条保存提醒已过期，请重新提交登录表单。');
@@ -600,7 +652,9 @@ export async function submissionMessage(token: string, type: unknown, raw: unkno
   } else {
     const data = object(await openVaultData(vaultId, vault.key, 'submitted:' + item.id, item.sealed));
     const username = string(data.username, 1024);
-    const matches = matchingAccounts(vault.catalog.items, origin, username);
+    const matches = matchingAccounts(vault.catalog.items, origin, username)
+      .filter(row => !data.changeId || (row.id === data.changeId && row.revision === data.changeRevision));
+    if (data.changeId && matches.length !== 1) throw new VaultError('原条目已变化，请重新核对密码。');
     const entry = fields.entryId === undefined ? (type === 'submission-draft' && matches.length === 1 ? matches[0] : undefined)
       : matches.find(row => row.id === id(fields.entryId));
     if (fields.entryId !== undefined && !entry) throw new VaultError('原条目已变化，请重新登录。');
@@ -632,13 +686,30 @@ async function offerSubmission(context: TargetContext, raw: unknown) {
   const input = object(raw);
   const selected = id(input.vaultId);
   if (!await remindersEnabled(selected) || !await isCurrent(context) || !await enabled(context.origin)) return false;
-  const username = string(input.username, 1024);
+  let username = string(input.username, 1024);
   const password = string(input.password, 64_000);
-  if (!username.trim() || !password) return false;
+  if ((!username.trim() && input.change !== true) || !password) return false;
   const vault = await tryOpenVault();
   if (!vault || vault.vaultId !== selected || (await blockedSites(selected)).includes(context.origin)) return false;
+  let changed: Login | undefined;
+  if (input.change === true) {
+    const previous = input.previous === undefined ? undefined : string(input.previous, 64_000);
+    for (const row of vault.catalog.items) {
+      if (row.kind !== 'login' || row.trashedAt || !row.username || (username && username !== row.username)
+        || !row.origins.includes(context.origin)) continue;
+      const record = vault.snapshot.entries.find(entry => entry.id === row.id);
+      if (!record) continue;
+      const saved = (await openEntry(vault.vaultId, vault.key, row, record.secret)).secret;
+      if (previous !== undefined && previous !== saved) continue;
+      if (changed || password === saved) return false;
+      changed = row;
+    }
+    if (!changed) return false;
+    username = changed.username;
+  }
   const pending = await submissions();
-  for (const item of matchingAccounts(vault.catalog.items, context.origin, username)) {
+  const existing = changed ? [] : matchingAccounts(vault.catalog.items, context.origin, username);
+  for (const item of existing) {
     const record = vault.snapshot.entries.find(entry => entry.id === item.id);
     if (record && (await openEntry(vault.vaultId, vault.key, item, record.secret)).secret === password) {
       if (pending[context.tabId]) { delete pending[context.tabId]; await writeSubmissions(pending); }
@@ -646,9 +717,9 @@ async function offerSubmission(context: TargetContext, raw: unknown) {
     }
   }
   const token = crypto.randomUUID();
-  const sealed = await sealVaultData(vault.vaultId, vault.key, 'submitted:' + token, { username, password });
+  const sealed = await sealVaultData(vault.vaultId, vault.key, 'submitted:' + token, { username, password, changeId: changed?.id, changeRevision: changed?.revision });
   assertLive(vault.session);
-  pending[context.tabId] = { id: token, vaultId: vault.vaultId, origin: context.origin, documentId: context.documentId, sealed, expiresAt: Date.now() + 90_000 };
+  pending[context.tabId] = { id: token, vaultId: vault.vaultId, origin: context.origin, documentId: context.documentId, change: !!changed, sealed, expiresAt: Date.now() + 90_000 };
   await writeSubmissions(pending);
   return true;
 }
